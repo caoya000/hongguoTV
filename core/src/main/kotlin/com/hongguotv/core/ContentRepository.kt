@@ -75,6 +75,22 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
      *  device_ids on the App API (playback + landpage feed) with HTTP 200 + empty body. */
     private val playbackSession = PlaybackDeviceSession.shared
 
+    // 2026-12-16：官网被限流时的 App 备用搜索（/reading/bookapi/search/tab/v）
+    private val appSearchHttp by lazy { http.newBuilder().cookieJar(okhttp3.CookieJar.NO_COOKIES).build() }
+    private data class AppSearchCursor(
+        val searchId: String, val passback: String, val nextOffset: Int?, val updatedAt: Long, val hasMore: Boolean,
+    )
+    private val appSearchCursors = linkedMapOf<Triple<ContentType, String, Int>, AppSearchCursor>()
+    private var appSearchSigner: Pair<PlaybackDeviceSession.Profile, Signer>? = null
+
+    /** 官网被限流/挑战页拦截的判定（444/403、或缺 `_ROUTER_DATA` 的挑战页）。 */
+    private fun websiteBlocked(e: IOException): Boolean {
+        val message = e.message.orEmpty()
+        return message.contains("HTTP 444") || message.contains("HTTP 403") ||
+            message.contains("页面没有内容数据") || message.contains("页面数据格式错误") ||
+            message.contains("页面数据不完整") || message.contains("剧集详情暂不可用")
+    }
+
     // ---------- shared HTTP helpers ----------
 
     private fun text(url: String, headers: Map<String,String> = emptyMap()): String {
@@ -371,11 +387,65 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
 
     fun search(keyword: String, page: Int = 1, type: ContentType = ContentType.SHORT): CatalogPage {
         require(keyword.isNotBlank() && keyword.length<=80 && page in 1..100)
-        // The website search does not constrain content type; use it for both.
-        val data = searchResult(keyword, page)
-        val rows = data.optJSONArray("searchList") ?: throw IOException("搜索数据结构已变化")
-        val items = valid(rows.objects().map(::card))
-        return CatalogPage(items, items.isNotEmpty() && data.optBoolean("hasMore", false) && page < 100)
+        return try {
+            // The website search does not constrain content type; use it for both.
+            val data = searchResult(keyword, page)
+            val rows = data.optJSONArray("searchList") ?: throw IOException("搜索数据结构已变化")
+            val items = valid(rows.objects().map(::card))
+            CatalogPage(items, items.isNotEmpty() && data.optBoolean("hasMore", false) && page < 100)
+        } catch (e: IOException) {
+            if (!websiteBlocked(e)) throw e
+            // 2026-12-16 晚：官网搜索返回 HTTP 444 → 走 App 备用搜索（对齐上游 N3urda 0.16.35）
+            appSearch(keyword, page, type)
+        }
+    }
+
+    /** App 备用搜索：`/reading/bookapi/search/tab/v`（注册匿名身份 + 六头签名）。 */
+    private fun appSearch(keyword: String, page: Int, type: ContentType): CatalogPage {
+        if (Thread.currentThread().isInterrupted) throw IOException("请求已取消")
+        val identity = playbackSession.profile(appSearchHttp)
+        val values = identity.values.toMutableMap()
+        for (key in listOf("version_code", "manifest_version_code", "update_version_code", "pv_player")) values[key] = "72232"
+        values["version_name"] = "7.2.2.32"
+        // 搜索绑定的版本与播放不同：进程内单独缓存一个 signer，避免反复换进程指纹
+        val signer = synchronized(appSearchCursors) {
+            appSearchSigner?.takeIf { it.first === identity }?.second
+                ?: Signer({ clock() }, values).also { appSearchSigner = identity to it }
+        }
+        val cursor = synchronized(appSearchCursors) {
+            val now = clock()
+            appSearchCursors.entries.removeAll {
+                now - it.value.updatedAt !in 0..300_000L ||
+                    (page == 1 && it.key.first == type && it.key.second == keyword)
+            }
+            appSearchCursors[Triple(type, keyword, page - 1)]
+        }
+        if (page > 1 && cursor == null) throw IOException("搜索会话已过期，请重新搜索")
+        if (cursor != null && !cursor.hasMore) return CatalogPage(emptyList(), false)
+        values.putAll(linkedMapOf(
+            "query" to keyword, "count" to "20",
+            "offset" to (cursor?.nextOffset ?: ((page - 1) * 20)).toString(),
+            "tab_type" to type.searchTab.toString(),
+            "bookshelf_search_plan" to "4", "use_correct" to "true", "user_is_login" to "0",
+        ))
+        cursor?.let {
+            if (it.searchId.isNotBlank()) values["search_id"] = it.searchId
+            if (it.passback.isNotBlank()) values["passback"] = it.passback
+        }
+        val signed = signer.sign("https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v", values)
+        val builder = Request.Builder().url(signed.url)
+        signed.headers.forEach { (k, v) -> builder.header(k, v) }
+        if (identity.cookie.isNotBlank()) builder.header("Cookie", identity.cookie)
+        val body = RequestScope.execute(appSearchHttp.newCall(builder.build())) { response ->
+            if (!response.isSuccessful) throw IOException("备用搜索服务拒绝请求（HTTP ${response.code}）")
+            response.body?.string().orEmpty()
+        }
+        val result = AppSearchPayload.parse(body, type, keyword)
+        synchronized(appSearchCursors) {
+            appSearchCursors[Triple(type, keyword, page)] =
+                AppSearchCursor(result.searchId, result.passback, result.nextOffset, clock(), result.hasMore)
+        }
+        return CatalogPage(result.items, result.hasMore && page < 100)
     }
 
     // ---------- search suggestions (pinyin-initials capable, from provider_hongguo_suggestions.go) ----------
@@ -461,11 +531,16 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
         if (baseKey.isBlank()) return emptyList()
         fun samePart(other: Series) = other.id != id &&
             other.id.matches(Regex("[0-9]{1,30}")) &&
-            SearchSuggest.searchText(SearchSuggest.seriesBase(other.title)) == baseKey
+            SearchSuggest.sameSeriesBase(title, other.title)
+        // 第 1 季没季号、只带冒号副标题时（皇帝城：不肖子孙气晕朕），基名会退化成整条标题；
+        // 查询先用副标题前的主名，才能召回「皇帝城第二季：…」这样的兄弟。
+        val loose = SearchSuggest.subtitleMain(title)?.let { SearchSuggest.searchText(it) }
         val queries = buildList {
-            add(base)
+            val first = if (loose != null && loose != baseKey) loose else base
+            add(first)
+            if (first != base && SearchSuggest.searchText(base) != SearchSuggest.searchText(first)) add(base)
             val plain = title.trim()
-            if (SearchSuggest.searchText(plain) != baseKey) add(plain)
+            if (SearchSuggest.searchText(plain) != SearchSuggest.searchText(first)) add(plain)
         }
         var merged = emptyList<Series>()
         for (query in queries) {
@@ -481,7 +556,17 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
 
     fun detail(id: String, type: ContentType = ContentType.SHORT): Detail {
         require(id.matches(Regex("[0-9]{1,30}")))
-        val data = extractRouter(webText("$site/detail?series_id=$id"))
+        return try {
+            detailFromWebsite(id, type)
+        } catch (e: IOException) {
+            // 2026-12-16 晚：官网详情页被 JS 挑战页拦截（200 但无 _ROUTER_DATA）→ 走 App 目录接口
+            if (!websiteBlocked(e)) throw e
+            detailFromApp(id, type)
+        }
+    }
+
+    private fun detailFromWebsite(id: String, type: ContentType): Detail {
+        val data = detailRouter(id)
         val loader = data.optJSONObject("loaderData") ?: throw IOException("剧集详情暂不可用")
         val page = (loader.keys().asSequence().mapNotNull { loader.optJSONObject(it) }
             .firstOrNull { it.length() > 0 && it.optJSONObject("seriesDetail") != null })
@@ -503,6 +588,26 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
         return Detail(series, episodes, type)
     }
 
+    /**
+     * 详情页偶发返回 200 但不含 `_ROUTER_DATA`（空壳页 / 风控页）。`text()` 只对 HTTP 4xx/5xx
+     * 重试，这里补上空壳页重试：自动连播下一季时一下切过去失败会停在错误页，得手动点重试。
+     */
+    private fun detailRouter(id: String): JSONObject {
+        var last: IOException? = null
+        for (attempt in 1..3) {
+            try {
+                return extractRouter(webText("$site/detail?series_id=$id"))
+            } catch (e: IOException) {
+                last = e
+                val msg = e.message.orEmpty()
+                val emptyShell = msg.contains("页面没有内容数据") || msg.contains("页面数据格式错误") || msg.contains("页面数据不完整")
+                if (!emptyShell || attempt == 3) throw e
+                Thread.sleep(400L * attempt)
+            }
+        }
+        throw last ?: IOException("剧集详情暂不可用")
+    }
+
     /** 浏览签名器（Argsus 六头）：目录接口不需要登录或播放设备注册，与上游一致。 */
     private val browseSigner by lazy { Signer.shared { clock() } }
 
@@ -512,19 +617,55 @@ class ContentRepository(val http: OkHttpClient = OkHttpClient.Builder().connectT
      * 网站 2026-11-27 起只暴露 3 条混淆预览 id，完整数字 id 只能从这里取。
      * 双域名回退（a/b），各自 5s 连接 / 8s 读 / 10s 总超时；失败保留最后一次异常原因。
      */
-    private fun directoryEpisodes(id: String, expectedCount: Int): List<String> {
+    private fun directoryEpisodes(id: String, expectedCount: Int): List<String> =
+        EpisodeDirectory.fromData(appDirectory(id), expectedCount)
+
+    /** App 目录接口的 `data`（`item_data_list` + `book_info`），双域名回退。 */
+    private fun appDirectory(id: String): JSONObject {
         var failure: IOException? = null
         for (host in listOf("api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com")) {
+            if (Thread.currentThread().isInterrupted) throw IOException("请求已取消")
             val signed = browseSigner.sign(
                 "https://$host/reading/bookapi/directory/all_items/v/",
                 VendorConstants.device + mapOf("book_id" to id, "need_version" to "true"))
             try {
-                return EpisodeDirectory.parse(text(signed.url, signed.headers), expectedCount)
+                val body = text(signed.url, signed.headers)
+                val root = try { JSONObject(body) } catch (_: Exception) { throw IOException("完整分集响应格式异常") }
+                val success = when {
+                    root.has("code") -> root.optInt("code", -1) == 0
+                    root.has("Code") -> root.optInt("Code", -1) == 0
+                    else -> root.optString("message").equals("SUCCESS", ignoreCase = true)
+                }
+                if (!success) throw IOException("完整分集接口暂不可用")
+                return root.optJSONObject("data") ?: throw IOException("完整分集数据缺失或异常")
             } catch (problem: IOException) {
                 failure = problem
             }
         }
         throw IOException("完整分集暂不可用，请稍后重试", failure)
+    }
+
+    /**
+     * 官网详情页被挑战页拦截时，用 App 目录接口的 `book_info` 拼出剧集信息。
+     * 标题/封面/简介/标签/集数都来自 `book_info`，分集是 `item_data_list[].item_id`。
+     */
+    private fun detailFromApp(id: String, type: ContentType): Detail {
+        val data = appDirectory(id)
+        val info = data.optJSONObject("book_info") ?: throw IOException("剧集详情暂不可用")
+        val expected = maxOf(info.optInt("serial_count", 0), info.optInt("drama_chapter_number", 0))
+        val episodes = EpisodeDirectory.fromData(data, expected)
+        val title = info.str("book_name").ifEmpty { info.str("original_book_name") }.ifEmpty { info.str("book_title") }
+        if (title.isBlank()) throw IOException("剧集详情暂不可用")
+        val cover = cleanUrl(info.str("thumb_url").ifEmpty { info.str("expand_thumb_url") }
+            .ifEmpty { info.str("horiz_thumb_url") }.ifEmpty { info.str("detail_page_thumb_url") })
+        val desc = info.str("abstract").ifEmpty { info.str("book_abstract_v2") }.ifEmpty { info.str("sub_abstract") }
+        val categoryNames = runCatching {
+            JSONArray(info.str("category_schema")).objects()
+                .mapNotNull { it.str("name").takeIf { n -> n.isNotBlank() } }
+        }.getOrDefault(emptyList())
+        val tags = if (categoryNames.isNotEmpty()) categoryNames.take(5).joinToString(" · ") else info.str("tags")
+        val series = Series(id, title, coverUrl(cover), desc, "全 ${episodes.size} 集", tags)
+        return Detail(series, episodes, type)
     }
 
     // ---------- stream: channel scheduler (App API first, public MP4 fallback) ----------

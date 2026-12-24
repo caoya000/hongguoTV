@@ -1763,7 +1763,7 @@ class MainActivity: Activity() {
             }
         })
     }
-    private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true) {
+    private fun openDetail(series: Series,resume: Boolean=false,autoplay: Boolean=true,fromStart: Boolean=false) {
         // Reservation placeholders (unpublished series, reservation:xxx ids) cannot be
         // resolved by the detail API — show the reservation info instead of a dead
         // "正在加载剧集…" page.
@@ -1778,11 +1778,12 @@ class MainActivity: Activity() {
         work({ repository.detail(series.id,tabContentType()) }, { result ->
             detail=result; library.observeFavorite(series.id,result.episodes.size,System.currentTimeMillis(),acknowledge=true)
             val progress=library.progress(series.id)
-            val target=ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
+            // fromStart：自动连播下一季从第 1 集开始，不沿用上一轮的续播进度
+            val target=if(fromStart) ResumePlayback.target(result.episodes,null,0,false) else ResumePlayback.target(result.episodes,progress?.episodeId,progress?.position ?: 0,progress?.completed==true)
             episodeIndex=target.index; group=episodeIndex/20
             if(resume) playEpisode(target.index,target.position,autoplay=detailAutoplay) else showDetail(false)
             fetchRelatedSeries(result.series)
-        }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay) } })
+        }, { problem -> error(body,problem) { openDetail(series,resume,detailAutoplay,fromStart) } })
     }
     private fun showDetail(focusEpisode: Boolean) {
         invalidatePage(); releaseCatalogViews(); screen="detail"; val data=detail ?: return showCatalog()
@@ -1946,6 +1947,7 @@ class MainActivity: Activity() {
     }
     private fun playEpisode(index: Int,position: Long=0,autoplay: Boolean=true,recovering: Boolean=false,autoDowngrade: Boolean=false) {
         updater.interrupt()
+        autoSeasonPending=false; seasonSwitchJob?.cancel(true); seasonSwitchJob=null
         val data=detail ?: return
         val playbackStarted=android.os.SystemClock.elapsedRealtime()
         val reuse=screen=="player" && player!=null && playerView!=null && !recovering && !playError
@@ -2054,7 +2056,10 @@ class MainActivity: Activity() {
                     if(state==Player.STATE_ENDED) {
                         saveProgress(true)
                         if(sleepTimer.episodeEnded()) stopForSleep()
-                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext && episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
+                        else if(foreground && requestedAutoplay && !pausedForLifecycle && library.autoNext) {
+                            if(episodeIndex<data.episodes.lastIndex) playEpisode(episodeIndex+1)
+                            else autoNextSeason(data)
+                        }
                         else { requestedAutoplay=false; p.pause(); playbackText.text="本集已结束"; showPanel() }
                     }
                 }
@@ -2073,6 +2078,39 @@ class MainActivity: Activity() {
             val source=ProgressiveMediaSource.Factory { VideoDataSource(remote) }.createMediaSource(MediaItem.Builder().setMediaId(requestedId).setUri("hongguotv://episode/$requestedId").setMimeType(MimeTypes.VIDEO_MP4).build())
             p.setMediaSource(source); p.seekTo(position.coerceAtLeast(0)); p.prepare(); p.playWhenReady=foreground && requestedAutoplay && !pausedForLifecycle && episodePanel==null
         }, { problem -> playerFailure(problem) })
+    }
+    /** 自动连播到下一季（2026-12-15）：最后一集播完后找同系列下一季，有则直接开播。 */
+    private var autoSeasonPending=false
+    private var seasonSwitchJob: java.util.concurrent.Future<*>?=null
+    private fun autoNextSeason(data: Detail) {
+        if(autoSeasonPending) return
+        autoSeasonPending=true
+        val series=data.series
+        val cached=relatedSeasons
+        fun proceed(seasons: List<Series>) {
+            val next=com.hongguotv.core.NextSeason.resolve(series,seasons)
+            if(next!=null) openDetail(next,resume=true,autoplay=true,fromStart=true) else finishSeason()
+        }
+        if(cached!=null) { proceed(cached); return }
+        // 相关剧集还在异步加载（或失败了）：自己再拉一次，不阻塞播放结束状态。
+        playbackText?.text="正在查找下一季…"
+        val ticket=generation
+        seasonSwitchJob?.cancel(true)
+        seasonSwitchJob=io.submit {
+            val seasons=runCatching { repository.relatedSeries(series.id,series.title) }.getOrDefault(emptyList())
+            main.post {
+                if(isDestroyed || generation!=ticket || detail?.series?.id!=series.id) { autoSeasonPending=false; return@post }
+                if(seasons.isNotEmpty()) relatedSeasons=seasons
+                proceed(seasons)
+            }
+        }
+    }
+    private fun finishSeason() {
+        autoSeasonPending=false
+        requestedAutoplay=false
+        player?.pause()
+        playbackText?.text="本集已结束"
+        showPanel()
     }
     private fun closeTransport(http: okhttp3.OkHttpClient?) {
         if(http==null) return
